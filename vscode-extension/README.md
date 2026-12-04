@@ -11,7 +11,7 @@
 
 - A clone of the SWE-Xplorer repository, installed into a Python 3.10+:
   ```bash
-  git clone --recurse-submodules https://github.com/mahirlabibdihan/SWE-Xplorer.git
+  git clone --recurse-submodules https://github.com/kagnlp/SWE-Xplorer.git
   cd SWE-Xplorer
   pip install -e .
   ```

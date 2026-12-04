@@ -56,7 +56,7 @@ Requirements:
 Clone with the pinned experiment dependencies:
 
 ```bash
-git clone --recurse-submodules https://github.com/mahirlabibdihan/SWE-Xplorer.git
+git clone --recurse-submodules https://github.com/kagnlp/SWE-Xplorer.git
 cd SWE-Xplorer
 ```
 
