@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from minisweagent import Agent, __version__
+from minisweagent.utils.experiment_logging import model_stats, clean_config
 
 
 def _get_class_name_with_module(obj: Any) -> str:
@@ -58,17 +59,11 @@ def save_traj(
         "trajectory_format": "mini-swe-agent-1",
     } | kwargs
     if agent is not None:
-        data["info"]["model_stats"]["instance_cost"] = agent.model.cost
-        data["info"]["model_stats"]["api_calls"] = agent.model.n_calls
-        data["info"]["model_stats"]["input_tokens"] = agent.model.input_tokens
-        data["info"]["model_stats"]["output_tokens"] = agent.model.output_tokens
+        data["info"]["model_stats"] = model_stats(agent.model)
         if hasattr(agent, "reward_model"):
-            data["info"]["reward_model_stats"]["instance_cost"] = agent.reward_model.model.cost
-            data["info"]["reward_model_stats"]["api_calls"] = agent.reward_model.model.n_calls
-            data["info"]["reward_model_stats"]["input_tokens"] = agent.reward_model.model.input_tokens
-            data["info"]["reward_model_stats"]["output_tokens"] = agent.reward_model.model.output_tokens
+            data["info"]["reward_model_stats"] = model_stats(agent.reward_model.model)
         data["messages"] = agent.messages
-        data["info"]["config"] = {
+        data["info"]["config"] = clean_config({
             "agent": agent.config.model_dump(),
             "model": agent.model.config.model_dump(),
             "reward_model": agent.reward_model.model.config.model_dump() if hasattr(agent, "reward_model") else None,
@@ -76,8 +71,10 @@ def save_traj(
             "agent_type": _get_class_name_with_module(agent),
             "model_type": _get_class_name_with_module(agent.model),
             "reward_model_type": _get_class_name_with_module(agent.reward_model.model) if hasattr(agent, "reward_model") else None,
-            "environment_type": _get_class_name_with_module(agent.env),
-        }
+            "environment_type": _get_class_name_with_module(agent.env.__dict__.get("wrapped_environment", agent.env)),
+            "environment_wrapper_type": _get_class_name_with_module(agent.env)
+                if "wrapped_environment" in agent.env.__dict__ else None,
+        })
     if extra_info:
         data["info"].update(extra_info)
 

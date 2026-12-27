@@ -21,6 +21,7 @@ import numpy as np
 from pathlib import Path
 from minisweagent.agents.bash_parser import BashParser
 from minisweagent.utils.log import instance_logger
+from minisweagent.utils.experiment_logging import inference_context, agent_event, node_snapshot, call_context
 from minisweagent.agents.repo_tree import result_to_structure, RepoNode, collect_rankable_nodes, dict_to_tree, collect_all_nodes, propagate_scores, remove_redundancy
 import requests
 import re
@@ -332,7 +333,10 @@ EOF
         # The issue we want to check
         issue_text = self.task
         # Get relevance score
-        for _ in range(3):  # Retry mechanism in case of transient errors
+        for attempt in range(3):  # Retry mechanism in case of transient errors
+            started = time.perf_counter()
+            error_type = None
+            score = None
             try:
                 response = requests.post(
                     os.environ["SENTENCE_TRANSFORMER_SERVER"] + "/v1/relevance", 
@@ -347,9 +351,14 @@ EOF
                 instance_logger.debug(f">> Relevance score for action '{action[:50] if action else '<<Invalid Action>>'}': {score:.4f}")
                 break
             except Exception as e:
+                error_type = type(e).__name__
                 instance_logger.debug(f">> Error calculating relevance score: {repr(e)}. Retrying...")
                 score = 0.0
                 time.sleep(1)
+            finally:
+                agent_event(self, 'similarity_request', context=call_context(), attempt=attempt,
+                            model='all-mpnet-base-v2', score=score, error_type=error_type,
+                            duration_seconds=time.perf_counter()-started)
             
         return score
     
@@ -462,6 +471,19 @@ EOF
         return new_value
     
     def _evaluate_node(self, node):
+        start = time.perf_counter()
+        with inference_context(phase="reward", node_id=node.id,
+                               parent_id=node.parent.id if node.parent else None,
+                               state_hash=node.state_hash,
+                               reward_origin="augmentation" if node.system_generated else "reconciliation" if node.merged else "action",
+                               expansion=self.n_expanded, iteration=getattr(self, "itr", None)):
+            score = self._evaluate_node_impl(node)
+        agent_event(self, "node_scored", node=node_snapshot(node),
+                    score_calculation=node.score_calculation,
+                    duration_seconds=time.perf_counter()-start)
+        return score
+
+    def _evaluate_node_impl(self, node):
         # Current active node should be node.parent
         if node.parent is None:
             raise Exception("Can't evaluate nodes without parent")

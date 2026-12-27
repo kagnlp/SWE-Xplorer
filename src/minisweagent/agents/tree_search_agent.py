@@ -1,11 +1,14 @@
-from minisweagent.agents.default import FormatError, Submitted
+from minisweagent.agents.default import FormatError, Submitted, LimitsExceeded
 from minisweagent.agents.tree_search_node import TreeSearchNode   
 from minisweagent.agents.reward_guided_agent import RewardGuidedAgentConfig, RewardGuidedAgent
 import minisweagent.agents.action_processor as action_processor
 from minisweagent.agents.frontier import Frontier
 from typing import List, Any, Optional
+from typing import Literal
+from pydantic import Field, model_validator
 import json
 from minisweagent.utils.log import instance_logger
+from minisweagent.utils.experiment_logging import inference_context, agent_event, node_snapshot
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from tqdm import tqdm
 import litellm
@@ -23,24 +26,45 @@ class TreeSearchAgentConfig(RewardGuidedAgentConfig):
     defer_termination: bool = True
     force_convergence: bool = True
     solution_selector: str = "rtv"
+    search_mode: Literal["iterative", "continuous"] = "iterative"
+    """Continuous mode uses bounded best-first search without iteration boundaries."""
+    max_frontier_size: int = Field(default=4, ge=1, strict=True)
+    """Maximum pending paths in continuous mode; does not cap the patch archive."""
     summarize_system_template: str = ""
     summarize_user_template: str = ""
     voting_system_template: str = ""
     voting_user_template: str = ""
+
+    @model_validator(mode="after")
+    def configure_continuous_search(self):
+        if self.search_mode == "continuous":
+            if self.step_limit <= 0:
+                raise ValueError("Continuous search requires a positive step_limit")
+            # Record the effective settings in saved trajectories as well as
+            # bypassing the corresponding iteration-only controller code.
+            self.itr_limit = 0
+            self.reconcile = False
+            self.force_convergence = False
+        return self
     
 class TreeSearchAgent(RewardGuidedAgent):
     def __init__(self, 
                  *args,  
                  config_class=TreeSearchAgentConfig, 
                  **kwargs):
+        self.experiment_recorder = kwargs.pop("experiment_recorder", None)
         super().__init__(*args, config_class=config_class, **kwargs)
-        self.frontier = Frontier()
+        self.frontier = Frontier(
+            budget=self.config.max_frontier_size if self.config.search_mode == "continuous" else None
+        )
         self.n_backtracks = 0
         self.itr = 1
         # create an empty list of size self.config.itr_limit+1
         self.node_map_itr = [{} for _ in range(self.config.itr_limit+2)] # NEW:
         self.terminating_nodes = {}
         self.rtv = []
+        self.stop_reason = None
+        agent_event(self, "search_initialized", effective_config=self.config.model_dump())
 
         
     def _backtrack(self, target_node):
@@ -163,6 +187,17 @@ class TreeSearchAgent(RewardGuidedAgent):
         
         if not terminating_nodes:
             return None
+        if not getattr(self, 'stop_reason', None):
+            # The submission threshold only stops the search before the final
+            # iteration, so check the budget and the iteration limit first.
+            self.stop_reason = (
+                'budget' if 0 < self.config.step_limit <= self.n_expanded + 1 else
+                'iteration_limit' if self.itr > self.config.itr_limit else
+                'submission_threshold' if self.n_submissions >= self.config.sub_thres
+                and len(self.terminating_nodes) >= self.config.u_sub_thres else 'candidate_selection'
+            )
+        agent_event(self, "candidate_selection_started",
+                    candidates=[node_snapshot(n) for n in terminating_nodes])
         
         return self._recursive_tournament_voting(terminating_nodes) # NEW
     
@@ -200,6 +235,12 @@ class TreeSearchAgent(RewardGuidedAgent):
     
     
     def _generate_merge_action(self, node_A, node_B):
+        with inference_context(phase="reconciliation", source_node_ids=[node_A.id, node_B.id],
+                               expansion=self.n_expanded, iteration=self.itr):
+            agent_event(self, "reconciliation_started", sources=[node_snapshot(node_A), node_snapshot(node_B)])
+            return self._generate_merge_action_impl(node_A, node_B)
+
+    def _generate_merge_action_impl(self, node_A, node_B):
         """
         Generate an action from the model and parse it
         
@@ -244,6 +285,8 @@ class TreeSearchAgent(RewardGuidedAgent):
         instance_logger.debug(f">> Merging nodes [{node_A.id}] and [{node_B.id}] with shared path length {self._count_shared_path_length(node_A, node_B)} and max divergence path length {self._get_max_divergence_path_length(node_A, node_B)}")
         
         merged_node = self._action_to_node(response, action, error, node_A, retries)
+        agent_event(self, "reconciliation_generated", node=node_snapshot(merged_node),
+                    source_node_ids=[node_A.id, node_B.id])
         # if not merged_node.cache_hit:
         #     self.action_cache[f"{merged_node.state_hash}_{merged_node.last_action['command']}"] = merged_node.id
         return  merged_node # A is parent, since it has higher value
@@ -286,6 +329,11 @@ class TreeSearchAgent(RewardGuidedAgent):
         )
     
     def _summarize_solution(self, node):
+        with inference_context(phase="candidate_summary", node_id=node.id,
+                               expansion=self.n_expanded, iteration=self.itr):
+            return self._summarize_solution_impl(node)
+
+    def _summarize_solution_impl(self, node):
         # Cache summary to avoid repeated LLM calls
         if node.solution_summary:
             return node.solution_summary
@@ -384,10 +432,19 @@ class TreeSearchAgent(RewardGuidedAgent):
         return verdict
 
     def _get_best_solution_by_voting(self, node_A: tuple, node_B: tuple) -> tuple:
+        with inference_context(phase="tournament", candidate_ids=[node_A[0].id, node_B[0].id],
+                               expansion=self.n_expanded, iteration=self.itr):
+            winner = self._get_best_solution_by_voting_impl(node_A, node_B)
+        agent_event(self, "tournament_match", candidate_ids=[node_A[0].id, node_B[0].id],
+                    winner_id=winner[0].id)
+        return winner
+
+    def _get_best_solution_by_voting_impl(self, node_A: tuple, node_B: tuple) -> tuple:
         messages = self._get_voting_messages(node_A[0], node_B[0])
         max_retries = 3
         for i in range(max_retries):
-            response = self.model.query(messages)
+            with inference_context(voting_retry=i):
+                response = self.model.query(messages)
             try:
                 verdict = self._parse_voting_response(response["content"])
                 break
@@ -435,6 +492,8 @@ class TreeSearchAgent(RewardGuidedAgent):
             return sorted_nodes[0] 
         
         candidates = sorted_nodes[:2*self.config.top_k_tree_pruning]  # 4*
+        agent_event(self, "tournament_pool", all_candidate_ids=[n.id for n in sorted_nodes],
+                    entrant_ids=[n.id for n in candidates])
         candidates = [(n, i) for i, n in enumerate(candidates)]
         
         # Generate summary in parallel
@@ -479,6 +538,7 @@ class TreeSearchAgent(RewardGuidedAgent):
                 "pairs": [(p[0][0].id, p[1][0].id if p[1] is not None else None) for p in pairs],
                 "winners": [c[0].id for c in new_candidates]
             })
+            agent_event(self, "tournament_round", **self.rtv[-1])
             
             instance_logger.debug(f">> Tournament Round {round}: {len(candidates)} candidates, {len(new_candidates)} winners")
             new_candidates.sort(key=lambda x: x[1])
@@ -843,6 +903,13 @@ Given both trajectories, what is the best next action to take from this point?
     
               
     def _update_iteration(self):
+        before = [node_snapshot(n) for _, n in self.frontier.queue]
+        agent_event(self, "iteration_boundary_started", frontier=before)
+        self._update_iteration_impl()
+        agent_event(self, "iteration_boundary_finished",
+                    frontier=[node_snapshot(n) for _, n in self.frontier.queue])
+
+    def _update_iteration_impl(self):
         self.node_map_itr[self.itr] = self.node_map # NEW:
         if self.n_submissions >= self.config.sub_thres and len(self.terminating_nodes) >= self.config.u_sub_thres:
         # if len(self.terminating_nodes) >= self.config.sub_thres: # Too harsh
@@ -972,6 +1039,16 @@ Given both trajectories, what is the best next action to take from this point?
         self.itr += 1
 
     def _expand(self):
+        with inference_context(phase="action", node_id=self.tree_node.id,
+                               expansion=self.n_expanded, iteration=self.itr):
+            agent_event(self, "expansion_started", node=node_snapshot(self.tree_node))
+            before = {n.id for n in self.tree_node.children}
+            result = self._expand_impl()
+            agent_event(self, "expansion_finished", node=node_snapshot(self.tree_node),
+                        generated=[node_snapshot(n) for n in self.tree_node.children if n.id not in before])
+            return result
+
+    def _expand_impl(self):
         if self.mode == "simulation":
             tree_nodes = [
                 n for n in self.tree_node.children if not n.system_generated and n.merged_value is not None
@@ -1084,7 +1161,63 @@ Given both trajectories, what is the best next action to take from this point?
         best_node = _search_best(self.tree_root)
         return best_node
         
+    def _finish_continuous_search(self):
+        """Use the existing augmentation, scoring, seeding, and tournament."""
+        best_node = self._get_best_terminating_node()
+        if best_node is None:
+            # Match the existing forced-submit fallback when there is no
+            # recorded candidate. Empty/invalid patches are not search paths.
+            candidate = self._make_terminating_action(self.tree_node)
+            if not candidate.is_terminating:
+                self.stop_reason = 'no_valid_patch'
+                instance_logger.warning("Continuous search ended without a valid patch to submit.")
+                raise LimitsExceeded()
+            if candidate.raw_value is None:
+                candidate.value = candidate.merged_value = self._evaluate_node(candidate)
+            self.terminating_nodes.setdefault(self._get_term_key(candidate), []).append(candidate)
+            best_node = self._get_best_terminating_node()
+            if best_node is None:
+                raise LimitsExceeded()
+        self.frontier.clear()
+        return best_node
+
+    def _select_continuous(self):
+        """Expand the best pending path, pruning overflow after each expansion."""
+        if self.mode != "evaluation":
+            raise ValueError("Continuous search cannot replay an iterative checkpoint")
+        if self.tree_node.visits == 1:
+            self._update_frontier([
+                child for child in self.tree_node.children
+                if not child.executed and child.visible and not child.is_terminating
+                and child.merged_value is not None and child.level < self.config.depth_limit
+            ])
+
+        budget_exhausted = self.n_expanded + 1 >= self.config.step_limit
+        stop_on_submissions = (
+            not self.config.defer_termination
+            and self.n_submissions >= self.config.sub_thres
+            and len(self.terminating_nodes) >= self.config.u_sub_thres
+        )
+        if budget_exhausted or stop_on_submissions or self.frontier.empty():
+            reason = "budget" if budget_exhausted else "submission_threshold" if stop_on_submissions else "empty_frontier"
+            self.stop_reason = reason
+            agent_event(self, "search_stopping", reason=reason)
+            best_node = self._finish_continuous_search()
+        else:
+            # Keep the priority computed by _add_actions_to_frontier. Calling
+            # _select_action here would force-submit at the limit and bypass
+            # the tree-search tournament.
+            _, best_node = self.frontier.pop()
+
+        self._backtrack(best_node)
+        if best_node.parent != self.tree_node:
+            best_node.parent.visits += 1
+            self.n_backtracks += 1
+        return best_node
+
     def _select(self):
+        if self.config.search_mode == "continuous":
+            return self._select_continuous()
         best_node = None 
         while best_node is None:
             if self.mode == "evaluation" and self.tree_node.visits == 1:
@@ -1158,10 +1291,13 @@ Given both trajectories, what is the best next action to take from this point?
     
     
     def _act(self):
+        agent_event(self, "node_selected", node=node_snapshot(self.tree_node),
+                    frontier=[{"node_id": n.id, "priority": p} for p, n in self.frontier.queue])
         if self.tree_node.is_terminating:
             self._stage_to_main_branch()
             self.tree_node.is_submission = True
             self.frontier.reset()
+            agent_event(self, "final_submission", node=node_snapshot(self.tree_node))
             
         if not self.tree_node.system_generated:
             self.add_message("assistant", **{"content": self.tree_node.last_action["thought"], "extra": self.tree_node.last_action.get("extra", {})})
@@ -1208,6 +1344,32 @@ Given both trajectories, what is the best next action to take from this point?
         return self.tree_node.observation
 
     def _update_frontier(self, tree_nodes: List[TreeSearchNode]):
+        if self.config.search_mode == "continuous":
+            # Use exactly the same path/node priorities as iterative search.
+            # Drop paths only from the active queue: hiding their tree nodes
+            # would also change augmentation and the final candidate pool.
+            queued = {node.id for _, node in self.frontier.queue}
+            additions = []
+            for node in tree_nodes:
+                if (node.id not in queued and not node.executed and node.visible
+                        and not node.is_terminating and node.merged_value is not None
+                        and node.level < self.config.depth_limit):
+                    additions.append(node)
+                    queued.add(node.id)
+            self._add_actions_to_frontier(additions)
+            self.frontier.budget = self.config.max_frontier_size
+            before = self.frontier.length()
+            before_ids = {node.id for _, node in self.frontier.queue}
+            if self.frontier.is_out_of_budget():
+                self.frontier.minimize()
+            agent_event(self, "frontier_pruned", cap=self.config.max_frontier_size,
+                        retained=[{"node_id": n.id, "priority": p} for p, n in self.frontier.queue],
+                        dropped_node_ids=sorted(before_ids - {n.id for _, n in self.frontier.queue}))
+            instance_logger.debug(
+                f">> Continuous frontier: retained {self.frontier.length()} of {before} paths "
+                f"(cap {self.config.max_frontier_size})."
+            )
+            return
         if len(tree_nodes) == 0:
             instance_logger.debug(f">> Frontier size {self.frontier.length()}. No new nodes to add.")
             return

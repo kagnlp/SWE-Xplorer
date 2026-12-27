@@ -43,15 +43,16 @@ def add_file_handler(path: Path | str, level: int = logging.DEBUG, *, print_path
     if print_path:
         print(f"Logging to '{path}'")
 
-def set_instance_file_handler(path: Path | str, level: int = logging.DEBUG, *, print_path: bool = True) -> None:
+def set_instance_file_handler(path: Path | str, level: int = logging.DEBUG, *, print_path: bool = True, mode: str = "a") -> None:
     logger = logging.getLogger(f"minisweagent_instance")
 
      # Remove existing FileHandlers
     for h in logger.handlers[:]:  # copy list to avoid modifying while iterating
         if isinstance(h, logging.FileHandler):
             logger.removeHandler(h)
+            h.close()
             
-    handler = logging.FileHandler(path, encoding="utf-8")
+    handler = logging.FileHandler(path, encoding="utf-8", mode=mode)
     handler.setLevel(level)
     formatter = logging.Formatter("%(message)s")
     handler.setFormatter(formatter)

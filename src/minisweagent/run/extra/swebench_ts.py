@@ -30,6 +30,13 @@ from minisweagent.utils.log import add_file_handler, logger, set_instance_file_h
 from minisweagent.agents.tree_search_agent import TreeSearchAgent
 from minisweagent.agents.single_action_agent import SingleActionAgent
 from minisweagent.agents.reward_model import RewardModel
+from minisweagent.utils.experiment_logging import (
+    ExperimentRecorder, RecordedEnvironment, write_run_manifest, model_stats, clean_config,
+    inference_context,
+    snapshot_server_metrics,
+)
+import gzip
+import hashlib
 
 _HELP_TEXT = """Run mini-SWE-agent on SWEBench instances.
 
@@ -134,7 +141,7 @@ def get_swebench_docker_image_name(instance: dict) -> str:
     return image_name
 
 
-def get_sb_environment(config: dict, instance: dict) -> Environment:
+def get_sb_environment(config: dict, instance: dict, recorder=None) -> Environment:
     # Make a copy to avoid mutating the original config across iterations
     import copy
     env_config = copy.deepcopy(config.get("environment", {}))
@@ -154,6 +161,8 @@ def get_sb_environment(config: dict, instance: dict) -> Environment:
     elif env_config["environment_class"] == "singularity":
         env_config["image"] = "docker://" + image_name
     env = get_environment(env_config)
+    if recorder is not None:
+        env = RecordedEnvironment(env, recorder)
     if startup_command := config.get("run", {}).get("env_startup_command"):
         startup_command = Template(startup_command, undefined=StrictUndefined).render(**instance)
         out = env.execute(startup_command)
@@ -257,25 +266,32 @@ def reproduce_instance(
     # Keep existing reproduction entry until we have a replacement result.
     # (instance_dir / f"{instance_id}.reproduction.traj.json").unlink(missing_ok=True)
     
-    model = get_model(config=repro_config.get("model", {}))
+    with _OUTPUT_FILE_LOCK:
+        if "_experiment_run" not in config:
+            config["_experiment_run"] = write_run_manifest(output_dir, config, reproduction_config=repro_config)
+    recorder = ExperimentRecorder(instance_dir, run_id=config['_experiment_run']['run_id'],
+                                   save_prompts=config.get('telemetry', {}).get('save_prompts', True))
     task = instance["problem_statement"]
+    recorder.record('task_started', instance_id=instance_id, stage='reproduction', config=clean_config(repro_config))
     
     progress_manager.update_instance_status(instance_id, "[Reproduction] Pulling/starting docker")
     
-    agent = None
+    agent = model = None
+    text_log_current = False
     extra_info = None
     exit_status = None
     result = ""
     
     try:
+        model = get_model(config=repro_config.get("model", {}))
+        model._experiment_recorder = recorder
         instance_dir.mkdir(parents=True, exist_ok=True)
         # Clear the log file for this instance if it already exists
         repro_log_path = instance_dir / "reproduction.log"
-        if repro_log_path.exists():
-            repro_log_path.unlink()
-        set_instance_file_handler(repro_log_path)
+        set_instance_file_handler(repro_log_path, mode="w")
+        text_log_current = True
         
-        env = get_sb_environment(repro_config, instance)
+        env = get_sb_environment(repro_config, instance, recorder=recorder)
         agent = ProgressTrackingReproductionAgent(
             model,
             env,
@@ -283,7 +299,8 @@ def reproduce_instance(
             instance_id=instance_id,
             **repro_config.get("agent", {}),
         )
-        exit_status, result = agent.run(task)
+        with inference_context(phase='reproduction'):
+            exit_status, result = agent.run(task)
         if result and not result.lstrip().startswith("diff --git"):
             raise ValueError(f"Invalid reproduction patch format for instance {instance_id}: {result[:200]}")
         update_reproductions_file(reproductions_dir, instance_id, model.config.model_name, result)
@@ -292,6 +309,12 @@ def reproduce_instance(
         exit_status, result = type(e).__name__, str(e)
         extra_info = {"traceback": traceback.format_exc()}
     finally:
+        extra_info = (extra_info or {}) | {'experiment': {
+            **config['_experiment_run'], 'attempt_id': recorder.attempt_id, 'stage': 'reproduction',
+            'telemetry_file': recorder.path.name,
+        }}
+        if model is not None:
+            extra_info['model_stats'] = model_stats(model)
         save_traj(
             agent,
             instance_dir / f"{instance_id}.reproduction.traj.json",
@@ -305,6 +328,11 @@ def reproduce_instance(
         if agent is not None and hasattr(agent, 'tree_root') and agent.tree_root is not None:
             with (instance_dir / f"{instance_id}.reproduction.tree.json").open("w", encoding="utf-8") as f:
                 json.dump(agent.tree_root.to_tree(), f, indent=2, ensure_ascii=False)
+        recorder.record('task_finished', instance_id=instance_id, stage='reproduction',
+                        exit_status=exit_status, model_stats=extra_info.get('model_stats'))
+        if text_log_current:
+            with gzip.open(instance_dir / f'reproduction.{recorder.attempt_id}.log.gz', 'wb') as f:
+                f.write((instance_dir / 'reproduction.log').read_bytes())
 
     return exit_status
 
@@ -321,29 +349,43 @@ def process_instance(
     instance_dir = output_dir / instance_id
     # Keep existing prediction entry until we have a replacement result.
     # (instance_dir / f"{instance_id}.traj.json").unlink(missing_ok=True)
-    model = get_model(config=config.get("model", {}))
-    reward_config = config.get("reward_model", {})
-    reward_model = RewardModel(
-        get_model(config=reward_config),
-        use_combined_scoring=reward_config.get("use_combined_scoring", True),
-        max_retries=reward_config.get("max_retries", 3)
-    )
+    with _OUTPUT_FILE_LOCK:
+        if "_experiment_run" not in config:
+            config["_experiment_run"] = write_run_manifest(output_dir, config, invocation="process_instance")
+    recorder = ExperimentRecorder(instance_dir, run_id=config['_experiment_run']['run_id'],
+                                   save_prompts=config.get('telemetry', {}).get('save_prompts', True))
     task = instance["problem_statement"]
+    recorder.record('task_started', instance_id=instance_id, stage='fixer', config=clean_config(config),
+                    issue_sha256=hashlib.sha256(task.encode()).hexdigest(),
+                    reproduction_patch_sha256=hashlib.sha256(reproduction_patch.encode()).hexdigest())
+    snapshot_server_metrics(recorder, config.get('telemetry', {}).get('server_metrics', {}), 'before')
 
     progress_manager.update_instance_status(instance_id, "[Fixer] Pulling/starting docker")
 
-    agent = None
+    agent = model = reward_model = None
+    text_log_current = False
     extra_info = None
     exit_status = None
     result = ""
 
     try:
+        model = get_model(config=config.get("model", {}))
+        model._experiment_recorder = recorder
+        model._experiment_role = 'coding'
+        reward_config = config.get("reward_model", {})
+        reward_model = RewardModel(
+            get_model(config=reward_config),
+            use_combined_scoring=reward_config.get("use_combined_scoring", True),
+            max_retries=reward_config.get("max_retries", 3)
+        )
+        reward_model.model._experiment_recorder = recorder
+        reward_model.model._experiment_role = 'reward'
         instance_dir.mkdir(parents=True, exist_ok=True)
-        # clear the log file for this instance if it already exists
-        if (instance_dir / "experiment.log").exists():
-            (instance_dir / "experiment.log").unlink()
-        set_instance_file_handler(instance_dir / "experiment.log")
-        env = get_sb_environment(config, instance)
+        # Close the previous handler before truncating the latest text log.
+        # Each completed attempt also has an immutable compressed copy.
+        set_instance_file_handler(instance_dir / "experiment.log", mode="w")
+        text_log_current = True
+        env = get_sb_environment(config, instance, recorder=recorder)
         # if dummy environment is used, we pass the previous .tree.json file to the agent to use it as checkpoint. Agent will just simulate the tree search without actually executing any command or calculating reward.
         agent_config = {**config.get("agent", {}), "reproduction_patch": reproduction_patch}
         agent = ProgressTrackingAgent(
@@ -352,6 +394,7 @@ def process_instance(
             reward_model,
             progress_manager=progress_manager,
             instance_id=instance_id,
+            experiment_recorder=recorder,
             **agent_config,
         )
         exit_status, result = agent.run(task)
@@ -361,6 +404,23 @@ def process_instance(
         exit_status, result = type(e).__name__, str(e)
         extra_info = {"traceback": traceback.format_exc()}
     finally:
+        experiment = {**config['_experiment_run'], 'attempt_id': recorder.attempt_id,
+                      'telemetry_file': recorder.path.name,
+                      'stop_reason': getattr(agent, 'stop_reason', None) or exit_status,
+                      'expansions': getattr(agent, 'n_expanded', None),
+                      'wall_time_seconds': time.perf_counter() - recorder.started}
+        artifact_suffixes = ['traj']
+        if agent is not None and agent.tree_root is not None:
+            artifact_suffixes += ['tree', 'rtv']
+        experiment['artifacts'] = {
+            suffix: f'{instance_id}.{suffix}.{recorder.attempt_id}.json.gz' for suffix in artifact_suffixes
+        }
+        experiment['text_log'] = f'experiment.{recorder.attempt_id}.log.gz' if text_log_current else None
+        extra_info = (extra_info or {}) | {'experiment': experiment}
+        if model is not None:
+            extra_info['model_stats'] = model_stats(model)
+        if reward_model is not None:
+            extra_info['reward_model_stats'] = model_stats(reward_model.model)
         save_traj(
             agent,
             instance_dir / f"{instance_id}.traj.json",
@@ -371,11 +431,26 @@ def process_instance(
             print_fct=logger.info,
         )
         # save tree
-        if agent is not None:
+        if agent is not None and agent.tree_root is not None:
             with (instance_dir / f"{instance_id}.tree.json").open("w", encoding="utf-8") as f:
                 json.dump(agent.tree_root.to_tree(), f, indent=2, ensure_ascii=False)
             with (instance_dir / f"{instance_id}.rtv.json").open("w", encoding="utf-8") as f:
                 json.dump(agent.rtv, f, indent=2, ensure_ascii=False)
+        # Keep each attempt's terminal artifacts when a task is rerun. The
+        # original filenames remain available to existing analysis scripts.
+        for suffix in artifact_suffixes:
+            artifact = instance_dir / f'{instance_id}.{suffix}.json'
+            if artifact.exists():
+                with gzip.open(instance_dir / f'{instance_id}.{suffix}.{recorder.attempt_id}.json.gz', 'wb') as f:
+                    f.write(artifact.read_bytes())
+        if text_log_current:
+            with gzip.open(instance_dir / experiment['text_log'], 'wb') as f:
+                f.write((instance_dir / 'experiment.log').read_bytes())
+        recorder.record('task_finished', instance_id=instance_id, exit_status=exit_status,
+                        experiment=experiment, model_stats=extra_info.get('model_stats'),
+                        reward_model_stats=extra_info.get('reward_model_stats'),
+                        submission_sha256=hashlib.sha256((result or '').encode()).hexdigest())
+        snapshot_server_metrics(recorder, config.get('telemetry', {}).get('server_metrics', {}), 'after')
 
     return exit_status, result
 
@@ -553,6 +628,13 @@ def main(
         config.setdefault("model", {})["model_name"] = model
     if model_class is not None:
         config.setdefault("model", {})["model_class"] = model_class
+    # Written after every CLI override, so it records the effective config.
+    config['_experiment_run'] = write_run_manifest(
+        output_path, config, dataset=dataset_path, split=split, shuffle_seed=42 if shuffle else None,
+        configured_workers=workers, execution_style='sequential_per_instance',
+        instance_ids=[x['instance_id'] for x in instances],
+        reproduction_config=clean_config(repro_config),
+    )
 
     if workers != 1:
         logger.info(

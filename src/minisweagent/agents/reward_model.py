@@ -17,6 +17,7 @@ from minisweagent.models.openrouter_model import (
 
 
 from minisweagent.utils.log import instance_logger
+from minisweagent.utils.experiment_logging import inference_context, call_context
 
 score_format_prompt = """
 Output format requirement:
@@ -318,6 +319,7 @@ Your task is specifically to make changes to non-test files in the current direc
             K_prompt,
             *score_args,
             log_file="reward_model_scores_specific.log",
+            metadata=call_context() | {"criterion": "specific", "action_type": cmd_type},
         )
         
         instance_logger.debug(
@@ -392,6 +394,7 @@ Your task is specifically to make changes to non-test files in the current direc
             K_prompt = knowledge_gain_prompt
 
         score_args = (task, offset, history_summary, trajectory, action, observation)
+        metadata = call_context() | {"action_type": cmd_type}
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
             futures = {
                 "consistency": executor.submit(
@@ -399,18 +402,21 @@ Your task is specifically to make changes to non-test files in the current direc
                     consistency_prompt,
                     *score_args,
                     log_file="reward_model_scores_consistency.log",
+                    metadata=metadata | {"criterion": "consistency"},
                 ),
                 "trajectory": executor.submit(
                     self.score,
                     trajectory_alignment_prompt,
                     *score_args,
                     log_file="reward_model_scores_trajectory.log",
+                    metadata=metadata | {"criterion": "trajectory_alignment"},
                 ),
                 "specific": executor.submit(
                     self.score,
                     K_prompt,
                     *score_args,
                     log_file="reward_model_scores_specific.log",
+                    metadata=metadata | {"criterion": "specific"},
                 ),
             }
 
@@ -437,6 +443,7 @@ Your task is specifically to make changes to non-test files in the current direc
         action: str,
         observation: str,
         log_file: str = "reward_model_scores.log",
+        metadata: dict | None = None,
     ) -> float:
         """Score a single dimension with retry logic.
 
@@ -453,6 +460,7 @@ Your task is specifically to make changes to non-test files in the current direc
         )
 
         curr_prompt = formatted_prompt
+        recorder = self.model.__dict__.get('_experiment_recorder')
 
         # with open(log_file, "w") as f:
         #     f.write(f"Prompt:\n{curr_prompt}")
@@ -463,9 +471,11 @@ Your task is specifically to make changes to non-test files in the current direc
             # Make LLM call with context window retry logic
             while True:
                 try:
-                    response = self.model.query(messages=[
-                        {"role": "user", "content": curr_prompt}
-                    ])
+                    with inference_context(**(metadata or {}), score_retry=retry_attempt,
+                                           retained_history_steps=n_steps):
+                        response = self.model.query(messages=[
+                            {"role": "user", "content": curr_prompt}
+                        ])
                     break
                 except (litellm.exceptions.ContextWindowExceededError, litellm.exceptions.BadRequestError, OpenRouterContextWindowExceededError) as e:
                     if n_steps == 1:
@@ -475,7 +485,11 @@ Your task is specifically to make changes to non-test files in the current direc
                         raise e
                         # return 0.2  # Return a low score if even the minimal prompt exceeds context window
                     
+                    previous_steps = n_steps
                     n_steps = max(1, n_steps - 1)
+                    if recorder:
+                        recorder.record('reward_context_truncated', context=metadata,
+                                        previous_steps=previous_steps, retained_steps=n_steps)
                     instance_logger.debug(f"Exception during model query: {e}. Reducing trajectory steps to {n_steps} and retrying.")
                     formatted_prompt = prompt.format(
                         task=task,
@@ -491,6 +505,9 @@ Your task is specifically to make changes to non-test files in the current direc
 
             out = response["content"]
             score, error = self.parse_score(out)
+            if recorder:
+                recorder.record('reward_score_parsed', context=metadata, score=score,
+                                parse_error=error, score_retry=retry_attempt)
 
             # If parsing succeeded, we're done.
             if error is None:
@@ -517,5 +534,8 @@ Your task is specifically to make changes to non-test files in the current direc
             
         if score is None:
             score = random.randint(0, 100)
+        if recorder:
+            recorder.record('reward_score_final', context=metadata, score=score / 100.0,
+                            used_fallback=error is not None)
 
         return score / 100.0  # Normalize to [0.0, 1.0]

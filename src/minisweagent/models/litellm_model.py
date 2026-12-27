@@ -19,6 +19,7 @@ from tenacity import (
 
 from minisweagent.models import GLOBAL_MODEL_STATS
 from minisweagent.models.utils.cache_control import set_cache_control
+from minisweagent.utils.experiment_logging import log_model_query, log_model_attempt
 
 # litellm._turn_on_debug()
 logger = logging.getLogger("litellm_model")
@@ -116,6 +117,7 @@ class LitellmModel:
             )
         ),
     )
+    @log_model_attempt
     def _query(self, messages: list[dict[str, str]], **kwargs):
         try:
             return litellm.completion(
@@ -129,6 +131,7 @@ class LitellmModel:
             self._log_query_exception(e, messages=messages, kwargs=kwargs)
             raise
 
+    @log_model_query
     def query(self, messages: list[dict[str, str]], **kwargs) -> dict:
         with self._api_call_lock:
             if self.config.set_cache_control:

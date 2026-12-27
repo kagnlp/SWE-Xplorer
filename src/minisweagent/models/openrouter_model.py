@@ -50,6 +50,8 @@ class OpenRouterContextWindowExceededError(Exception):
 
     pass
 
+from minisweagent.utils.experiment_logging import log_model_query, log_model_attempt
+
 class OpenRouterModel:
     _api_call_lock = threading.RLock()
     
@@ -75,6 +77,7 @@ class OpenRouterModel:
             )
         ),
     )
+    @log_model_attempt
     def _query(self, messages: list[dict[str, str]], **kwargs):
         headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -113,6 +116,7 @@ class OpenRouterModel:
         except requests.exceptions.RequestException as e:
             raise OpenRouterAPIError(f"Request failed: {e}") from e
 
+    @log_model_query
     def query(self, messages: list[dict[str, str]], **kwargs) -> dict:
         if self.config.set_cache_control:
             messages = set_cache_control(messages, mode=self.config.set_cache_control)

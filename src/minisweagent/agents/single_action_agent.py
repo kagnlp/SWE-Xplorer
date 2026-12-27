@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 
 from minisweagent.utils.log import instance_logger
+from minisweagent.utils.experiment_logging import inference_context, call_context
 
 class NoActionFound(Exception):
     """Raised when the agent has reached its cost or step limit."""
@@ -352,7 +353,7 @@ class SingleActionAgent(DefaultAgent):
             instance_logger.debug(f"Reusing existing summary from {steps_after_last_summary} steps ago for context compaction.")
             new_summary = last_summary # Case: Multiple Candidate actions generated at the same step, so we can reuse the summary from the first one without extra summarization cost.
         else:
-            new_summary = self._summarize(old_msgs, last_summary)
+            new_summary = self._summarize(old_msgs, last_summary, node_id=node.id)
             
         summary_node = node
         steps_to_cover = min_steps # convert messages → steps
@@ -378,7 +379,7 @@ class SingleActionAgent(DefaultAgent):
             lines.append(f"{role.upper()}: {content}")
         return "\n".join(lines)
 
-    def _summarize(self, old_msgs: list, prev_summary: str = None) -> str:
+    def _summarize(self, old_msgs: list, prev_summary: str = None, node_id=None) -> str:
         instance_logger.debug(f">> Compacting history of {len(old_msgs)} messages into summary. Previous summary length: {len(prev_summary) if prev_summary else 0} characters.")
     
         messages = [
@@ -417,7 +418,8 @@ class SingleActionAgent(DefaultAgent):
             }
         ]
             
-        response = self.model.query(messages)
+        with inference_context(phase="context_summary", node_id=node_id):
+            response = self.model.query(messages)
         summary = response["content"].strip()   
          
          
@@ -514,7 +516,13 @@ class SingleActionAgent(DefaultAgent):
         # save to file for debugging
         # with open("debug_messages.json", "w", encoding="utf-8") as f:
         #     json.dump(messages, f, indent=4, ensure_ascii=False)
-        response = self.model.query(messages)
+        context = call_context()
+        with inference_context(
+            phase=context.get("phase", "action"),
+            node_id=context.get("node_id", self.tree_node.id if self.tree_node else None),
+            expansion=self.n_expanded, iteration=getattr(self, "itr", None),
+        ):
+            response = self.model.query(messages)
         if "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT" in response["content"]:
             response["content"] = response["content"].replace("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT", "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached")
         return response
