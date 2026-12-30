@@ -15,7 +15,8 @@ The system uses mini-SWE-agent as its lightweight backbone and adds:
 - lightweight Git-based code-state restoration;
 - deferred termination and recursive tournament voting for final patch selection.
 
-This repository is the working research artifact for the **SWE-Xplorer** paper.
+This repository is the working research artifact for the
+[**SWE-Xplorer** paper](https://arxiv.org/abs/2612.44936).
 It also provides reproducible experiment setups for multiple agent scaffolds,
 including the SWE-Xplorer tree-search agent, base mini-SWE-agent, OpenHands,
 Claude Code, and OpenCode.
@@ -412,6 +413,20 @@ stack and experiment infrastructure.
 - Logs and trajectories from the paper's runs are published in
   [SWE-Xplorer-Experiments](https://github.com/mahirlabibdihan/SWE-Xplorer-Experiments).
 
+
+## Citation
+
+```bibtex
+@misc{dihan2026swexplorer,
+  title   = {SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search},
+  author  = {Dihan, Mahir Labib and Ali, Mohammed Eunus and Parvez, Md Rizwan},
+  year    = {2026},
+  eprint  = {2612.44936},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.AI},
+  url     = {https://arxiv.org/abs/2612.44936}
+}
+```
 
 ## Acknowledgments
 
